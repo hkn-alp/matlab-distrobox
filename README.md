@@ -1,63 +1,96 @@
-# MATLAB Distrobox Environment
+# MATLAB (R2026b) on NixOS via Distrobox
 
-An automated, portable setup for running MATLAB via the MathWorks Package Manager (MPM) inside an isolated Ubuntu 24.04 Distrobox container.
+Declarative, isolated setup for running **MATLAB R2026b** inside an Ubuntu 24.04 Distrobox container (`astro`) on a NixOS host with NVIDIA GPU acceleration, native Wayland rendering, dark theme integration, MATLAB Drive synchronization, and host browser link forwarding.
 
-This architecture is explicitly designed for immutable operating systems (like NixOS) and Btrfs snapshot workflows (like Snapper). By keeping the container home and application binaries in a dedicated persistent subvolume, it prevents multi-gigabyte MATLAB toolboxes from polluting your root directory or bloating your system rollbacks.
+---
 
-## Features
-* **Isolated Footprint:** Installs MATLAB into a custom `--home` and mounted `/opt/apps` volume, keeping host dotfiles and system snapshots clean.
-* **Modern Authentication:** Uses `mpm` to bypass legacy license files, allowing you to activate MATLAB via web browser SSO (Campus-Wide Licenses).
-* **Bidirectional Browser Integration:** Bridges `xdg-open` inside the container to your host's default browser for SSO and external links, and registers `matlab://` and `mw-matlab://` URI handlers on the host so browser links launch directly into the container.
-* **Auto-Shutdown:** Tracks active MATLAB instances and automatically stops the `astro` container (along with `MathWorksServiceHost` and other background daemons) once the last MATLAB window is closed.
-* **Wayland & X11 Ready:** Automatically configures graphical environment variables and dark theme flags so the modern Chromium-based MATLAB desktop runs smoothly without white flashes.
-* **Clean Uninstall:** Includes a built-in `uninstall` subcommand to remove the container, host desktop entry, and MIME/URI associations, with an optional prompt to purge persistent data.
+## Architecture & Directory Layout
 
-## Prerequisites
-* Linux host environment (NixOS, Fedora Silverblue/Kinoite, Arch, Ubuntu, etc.)
-* [Distrobox](https://github.com/89luca89/distrobox) installed.
-* Podman or Docker installed.
+All stateful data is stored under `~/.local/share/containers/` so MATLAB binaries and MathWorks credentials persist across container rebuilds and NixOS generations:
 
-## Setup Instructions
+| Host Path | Container Path | Purpose |
+| :--- | :--- | :--- |
+| `~/.local/share/containers/distrobox-homes/astro/` | `$HOME` | Isolated container home (MathWorks ServiceHost, licenses, MATLAB preferences, GTK dark theme configs) |
+| `~/.local/share/containers/apps/matlab/R2026b/` | `/opt/apps/matlab/R2026b` | MATLAB installation directory (survives container removal/recreation) |
+| `~/.local/share/containers/apps/matlab/matlab-launcher` | — | Host wrapper script managing environment sanitization, `MATLABConnector`, and container lifecycle |
+| `~/.local/share/applications/astro-matlab.desktop` | — | Desktop entry (**MATLAB (Astro)**) and local file MIME associations (`.m`, `.mat`, `.slx`) |
 
-1. **Clone the repository:**
-```bash
-git clone https://github.com/hkn-alp/matlab-distrobox.git
-cd matlab-distrobox
+---
 
-```
+## Features & Integration Scope
 
-2. **Configure your Toolboxes:**
-Open `mpm-input-r2026b.txt` and uncomment the specific toolboxes you need (e.g., `product.Aerospace_Toolbox`, `product.Optimization_Toolbox`).
-3. **Run the Installer:**
-Make the script executable and run it:
+* **Hardware-Accelerated Wayland UI & Dark Mode:** Configures `--nvidia` passthrough, `GDK_BACKEND=wayland,x11`, `QT_QPA_PLATFORM="wayland;xcb"`, Adwaita Dark GTK3/GTK4 themes, and Chromium Embedded Framework (CEF) dark mode flags (`--force-dark-mode --enable-features=WebUIDarkMode`).
+* **MATLAB → Host Browser Forwarding:** Installs `/usr/local/bin/matlab-browser` (linked to `/usr/bin/xdg-open`) inside `astro` to strip MATLAB's bundled `LD_LIBRARY_PATH` and delegate authentication/documentation links to your NixOS host browser via `xdg-desktop-portal` (with automatic fallback to `/run/current-system/sw/bin/firefox`).
+* **MATLAB Drive Background Sync:** Automatically wraps and starts `MATLABConnector` in the background on launch when not already active.
+* **Automatic Container Shutdown:** An `EXIT` trap (`flock`-guarded) checks for remaining `MATLAB` or `MATLABWindow` processes when a session closes and runs `distrobox stop -Y astro` once the last window exits.
+* **Local File & Directory Opening:** Supports launching directly into a project folder (`-sd`) or opening `.m`, `.slx`, and `.mat` files (`uiopen`) from your file manager or terminal.
+* **Browser → MATLAB URI Links Excluded:** Custom protocol handlers (`mw-matlab://`, `matlab://`) are intentionally omitted to avoid ServiceHost `LD_LIBRARY_PATH` conflicts and deprecated OpenGL startup flags. Access MathWorks cloud files through local **MATLAB Drive** sync instead.
 
-```bash
-chmod +x setup-matlab
-./setup-matlab
+---
 
-```
+## Prerequisites (NixOS Host)
 
-*The script will ask if you want to run `mpm install` immediately. Press `y` and it will automatically use the `mpm-input-rXXXXy.txt` file included in the repository.*
+Ensure your NixOS configuration provides:
 
-4. **Authenticate:**
-Once installed, launch MATLAB from your host desktop application grid or via the terminal wrapper. MATLAB will open your host web browser automatically via the `xdg-open` bridge. Log in with your university/MathWorks credentials to activate your local session.
+* **Container Runtime & Distrobox:** `distrobox` and `podman` (or `docker`)
+* **NVIDIA Container Support:** `hardware.nvidia-container-toolkit.enable = true`
+* **Desktop Portal:** `xdg.portal.enable = true` (for forwarding links from MATLAB to Firefox)
 
-## Uninstalling
+---
 
-To remove the container and all host-side integration (`.desktop` entry, launcher wrapper, lockfile, and `mimeapps.list` URI associations), run:
+## Installation
 
-```bash
-./setup-matlab uninstall
+1. **Prepare your `mpm` input file (optional, for automated install):**
+   Place `mpm-input-r2026b.txt` in the same directory as `setup-matlab`. The script will automatically copy it into the container home and set `destinationFolder=/opt/apps/matlab/R2026b`.
 
-```
+2. **Run the setup script:**
+   ```bash
+   chmod +x setup-matlab
+   ./setup-matlab
+   ```
+   When prompted (`Do you want to run mpm install now? [y/N]:`), enter `y` to install MATLAB via `mpm`, or `n` if `/opt/apps/matlab/R2026b` is already populated.
 
-You will be prompted before the script deletes the persistent container home (`~/.local/share/containers/distrobox-homes/astro`) and the MATLAB installation directory (`~/.local/share/containers/apps/matlab`).
+3. **Sign in & activate:**
+   Launch **MATLAB (Astro)** from your application launcher. Sign-in redirects open in your host Firefox browser and return automatically to MATLAB.
 
-## File Structure
+---
 
-* `setup-matlab`: The core deployment and uninstallation script. Handles dependencies, container creation, host browser bridging, auto-stop wrapper generation, and desktop integration.
-* `mpm-input-rXXXXy.txt`: The configuration file dictating which products and toolboxes `mpm` will download. Safe to share publicly (contains no keys or personal data).
+## Usage
 
-## Future Roadmap
+* **Application Launcher:** Search for **MATLAB (Astro)** in your desktop launcher.
+* **Terminal (Desktop):**
+  ```bash
+  ~/.local/share/containers/apps/matlab/matlab-launcher
+  ```
+* **Open a specific working directory:**
+  ```bash
+  ~/.local/share/containers/apps/matlab/matlab-launcher /path/to/project
+  ```
+* **Open a specific file (`.m`, `.slx`, `.mat`):**
+  ```bash
+  ~/.local/share/containers/apps/matlab/matlab-launcher /path/to/script.m
+  ```
 
-* General Mission Analysis Tool (GMAT) container integration.
+---
+
+## Maintenance & Uninstallation
+
+* **Add Toolboxes Later:**
+  ```bash
+  distrobox enter astro -- sudo /usr/local/bin/mpm install \
+    --release=R2026b \
+    --destination=/opt/apps/matlab/R2026b \
+    --products="Simulink Aerospace_Toolbox Control_System_Toolbox"
+  ```
+
+* **Rebuild Container Without Re-downloading MATLAB:**
+  ```bash
+  distrobox stop -Y astro && distrobox rm -f astro
+  ./setup-matlab   # Answer 'n' at the mpm prompt to reuse existing binaries
+  ```
+
+* **Uninstall:**
+  ```bash
+  ./setup-matlab uninstall
+  ```
+  Removes the `astro` Distrobox container, host `.desktop` entry, launcher script, and MIME associations, then prompts `[y/N]` before deleting `~/.local/share/containers/distrobox-homes/astro` and `~/.local/share/containers/apps/matlab`.
