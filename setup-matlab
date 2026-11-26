@@ -192,10 +192,16 @@ export MATLAB_CEF_ARGS="--force-dark-mode --enable-features=WebUIDarkMode"
 cleanup_if_last() {
     (
         flock -x 200
-        sleep 2
-        if ! distrobox enter "$CONTAINER_NAME" -- pgrep -f "/bin/glnxa64/MATLAB|MATLABWindow" >/dev/null 2>&1; then
-            distrobox stop -Y "$CONTAINER_NAME" >/dev/null 2>&1 || true
+        if ! podman ps --format "{{.Names}}" 2>/dev/null | grep -Fxq "$CONTAINER_NAME"; then
+            exit 0
         fi
+        for _ in $(seq 1 20); do
+            if ! podman top "$CONTAINER_NAME" comm 2>/dev/null | tail -n +2 | grep -Eq "^(MATLAB|MATLABWindow)$"; then
+                distrobox stop -Y "$CONTAINER_NAME" >/dev/null 2>&1 || true
+                break
+            fi
+            sleep 1
+        done
     ) 200>/tmp/astro-matlab-cleanup.lock
 }
 trap cleanup_if_last EXIT
