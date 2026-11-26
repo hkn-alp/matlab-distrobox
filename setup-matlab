@@ -9,9 +9,67 @@ CONTAINER_STORAGE="$HOME/.local/share/containers"
 CONTAINER_HOME="$CONTAINER_STORAGE/distrobox-homes/$CONTAINER_NAME"
 APPS_DIR="$CONTAINER_STORAGE/apps"
 MATLAB_DIR="$APPS_DIR/matlab"
+DESKTOP_FILE="$HOME/.local/share/applications/astro-matlab.desktop"
+MIMEAPPS_FILE="$HOME/.config/mimeapps.list"
 
 # 🎯 SINGLE SOURCE OF TRUTH FOR VERSION
 MATLAB_RELEASE="R2026b"
+
+uninstall_matlab() {
+    echo "🧹 Uninstalling MATLAB Distrobox environment (${CONTAINER_NAME})..."
+
+    # 1. Stop and remove the Distrobox container
+    if distrobox list | awk -F'|' 'NR>1 {gsub(/^[ \t]+|[ \t]+$/, "", $2); print $2}' | grep -Fxq "$CONTAINER_NAME"; then
+        echo "🛑 Stopping and removing container '${CONTAINER_NAME}'..."
+        distrobox stop -Y "$CONTAINER_NAME" 2>/dev/null || true
+        distrobox rm -f "$CONTAINER_NAME" 2>/dev/null || true
+    else
+        echo "ℹ️ Container '${CONTAINER_NAME}' not found. Skipping."
+    fi
+
+    # 2. Remove host desktop entry, launcher, and lockfile
+    echo "🗑️ Removing host .desktop entry, launcher, and lockfile..."
+    rm -f "$DESKTOP_FILE" "$MATLAB_DIR/matlab-launcher" "/tmp/astro-matlab-cleanup.lock"
+
+    # 3. Clean up MIME / URI handler associations from mimeapps.list
+    if [ -f "$MIMEAPPS_FILE" ]; then
+        echo "🔗 Removing astro-matlab.desktop from ${MIMEAPPS_FILE}..."
+        sed -i '/astro-matlab\.desktop/d' "$MIMEAPPS_FILE"
+    fi
+
+    # 4. Prompt before deleting persistent container home & multi-GB MATLAB binaries
+    echo ""
+    read -rp "Delete container home (${CONTAINER_HOME}) and MATLAB files (${MATLAB_DIR})? [y/N]: " PURGE_DATA
+    if [[ "$PURGE_DATA" =~ ^[Yy]$ ]]; then
+        echo "🔥 Deleting persistent directories..."
+        rm -rf "$CONTAINER_HOME" "$MATLAB_DIR"
+    else
+        echo "📦 Kept persistent directories (${CONTAINER_HOME} and ${MATLAB_DIR})."
+    fi
+
+    # 5. Refresh host desktop and icon caches
+    echo "🔄 Updating desktop and icon caches..."
+    update-desktop-database "$HOME/.local/share/applications/" 2>/dev/null || true
+    if [ -d "$HOME/.local/share/icons" ]; then
+        gtk-update-icon-cache -f -t "$HOME/.local/share/icons/" 2>/dev/null || true
+    fi
+
+    echo "✅ Uninstall complete."
+    exit 0
+}
+
+# Handle CLI arguments
+case "${1:-install}" in
+    uninstall|--uninstall|-u)
+        uninstall_matlab
+        ;;
+    install|--install|"")
+        ;;
+    *)
+        echo "Usage: $0 [install | uninstall]"
+        exit 1
+        ;;
+esac
 
 echo "📁 Ensuring required host and theme directories exist..."
 mkdir -p \
@@ -44,8 +102,8 @@ else
     echo "ℹ️ Container ${CONTAINER_NAME} already exists. Skipping creation."
 fi
 
-# 2. Install System Dependencies & MPM
-echo "📦 Installing Ubuntu 24.04 dependencies and mpm..."
+# 2. Install System Dependencies, MPM, and Host Browser Bridge
+echo "📦 Installing Ubuntu 24.04 dependencies, mpm, and xdg-open host bridge..."
 distrobox enter "$CONTAINER_NAME" -- bash -c '
     set -euo pipefail
     sudo apt-get update && sudo apt-get install -y \
@@ -64,6 +122,13 @@ distrobox enter "$CONTAINER_NAME" -- bash -c '
         sudo curl -fsSL https://www.mathworks.com/mpm/glnxa64/mpm -o /usr/local/bin/mpm
         sudo chmod +x /usr/local/bin/mpm
     fi
+
+    # Forward container URL/file open requests to the host browser
+    sudo tee /usr/local/bin/xdg-open > /dev/null << '\''XDG_EOF'\''
+#!/usr/bin/env bash
+exec distrobox-host-exec xdg-open "$@"
+XDG_EOF
+    sudo chmod +x /usr/local/bin/xdg-open
 '
 
 # 3. Automatic Repository MPM Installation
@@ -75,16 +140,11 @@ if [[ "$RUN_MPM" =~ ^[Yy]$ ]]; then
 
     if [ -f "$DEFAULT_INPUT_FILE" ]; then
         echo "⏳ Installing MATLAB via mpm using repository configuration..."
-        
-        # Copy to the exact name that the subsequent sed commands expect
         cp "$DEFAULT_INPUT_FILE" "$CONTAINER_HOME/mpm-input-${MATLAB_RELEASE,,}.txt"
 
-        # Dynamically override the destination folder to match MATLAB_RELEASE (handles commented lines too)
+        # Dynamically override the destination folder to match MATLAB_RELEASE
         sed -i "s|^#*[[:space:]]*destinationFolder=.*|destinationFolder=/opt/apps/matlab/${MATLAB_RELEASE}|" "$CONTAINER_HOME/mpm-input-${MATLAB_RELEASE,,}.txt"
-        
-        # ❌ REMOVED the 'sed' command that stripped the checksum line
 
-        # Run MPM inside the container, utilizing the isolated $HOME
         distrobox enter "$CONTAINER_NAME" -- bash -c "
             sudo /usr/local/bin/mpm install --inputfile \"\$HOME/mpm-input-${MATLAB_RELEASE,,}.txt\"
         "
@@ -97,63 +157,79 @@ fi
 echo "⚙️ Creating host launcher wrapper in ${MATLAB_DIR}/matlab-launcher..."
 cat << 'MATLAB_LAUNCH_EOF' > "$MATLAB_DIR/matlab-launcher"
 #!/usr/bin/env bash
-FILE_PATH="${1:-}"
+set -euo pipefail
+
+CONTAINER_NAME="astro"
+MATLAB_BIN="/opt/apps/matlab/@@MATLAB_RELEASE@@/bin/matlab"
+ARG="${1:-}"
 
 # Native Wayland & Dark Theme flags to eliminate initial white flash in GTK/Chromium UI
 export GDK_BACKEND=wayland,x11
 export QT_QPA_PLATFORM="wayland;xcb"
 export GTK_THEME=Adwaita:dark
 export QT_STYLE_OVERRIDE=Adwaita-Dark
-
-# Force embedded Chromium (JCEF/CEF) to initialize with a dark canvas immediately
 export MATLAB_CEF_ARGS="--force-dark-mode --enable-features=WebUIDarkMode"
 
-if [ -n "$FILE_PATH" ]; then
-    ABS_PATH=$(realpath "$FILE_PATH")
+# Ensure MATLAB uses the host-bridged xdg-open inside the container
+export BROWSER="/usr/local/bin/xdg-open"
+
+# Stop container and all background daemons when the last MATLAB window closes
+cleanup_if_last() {
+    (
+        flock -x 200
+        if ! distrobox enter "$CONTAINER_NAME" -- pgrep -f "/bin/glnxa64/MATLAB" >/dev/null 2>&1; then
+            distrobox stop -Y "$CONTAINER_NAME" >/dev/null 2>&1 || true
+        fi
+    ) 200>/tmp/astro-matlab-cleanup.lock
+}
+trap cleanup_if_last EXIT
+
+# Handle URI schemes from host browser (e.g., matlab:// or mw-matlab://)
+if [[ "$ARG" =~ ^(matlab|mw-matlab):// ]]; then
+    distrobox enter "$CONTAINER_NAME" -- "$MATLAB_BIN" -desktop -nosplash "$ARG"
+
+elif [ -n "$ARG" ]; then
+    CLEAN_PATH="${ARG#file://}"
+    ABS_PATH=$(realpath "$CLEAN_PATH")
 
     if [ -d "$ABS_PATH" ]; then
-        # Target is a directory: just start MATLAB in that directory
-        exec distrobox enter astro -- /opt/apps/matlab/@@MATLAB_RELEASE@@/bin/matlab -desktop -nosplash -sd "$ABS_PATH"
+        distrobox enter "$CONTAINER_NAME" -- "$MATLAB_BIN" -desktop -nosplash -sd "$ABS_PATH"
     else
-        # Target is a file: extract parent directory, start there, and open the file
         DIR_PATH=$(dirname "$ABS_PATH")
         ESCAPED_FILE="${ABS_PATH//\'/\'\'}"
         ESCAPED_DIR="${DIR_PATH//\'/\'\'}"
-
-        # Combine cd() inside -r with -sd as a fallback so Startup settings don't override it
         CMD="try cd('$ESCAPED_DIR'); uiopen('$ESCAPED_FILE', true); catch ME; disp(ME.message); end"
 
-        exec distrobox enter astro -- /opt/apps/matlab/@@MATLAB_RELEASE@@/bin/matlab -desktop -nosplash -sd "$DIR_PATH" -r "$CMD"
+        distrobox enter "$CONTAINER_NAME" -- "$MATLAB_BIN" -desktop -nosplash -sd "$DIR_PATH" -r "$CMD"
     fi
 else
-    exec distrobox enter astro -- /opt/apps/matlab/@@MATLAB_RELEASE@@/bin/matlab -desktop -nosplash
+    distrobox enter "$CONTAINER_NAME" -- "$MATLAB_BIN" -desktop -nosplash
 fi
 MATLAB_LAUNCH_EOF
 
-# Inject the release variable safely into the wrapper script
 sed -i "s/@@MATLAB_RELEASE@@/${MATLAB_RELEASE}/g" "$MATLAB_DIR/matlab-launcher"
-
 chmod +x "$MATLAB_DIR/matlab-launcher"
 
 # 5. Create Desktop Entry on the Host
 echo "🖥️ Generating host .desktop entry..."
-cat << MATLAB_DESKTOP_EOF > "$HOME/.local/share/applications/astro-matlab.desktop"
+cat << MATLAB_DESKTOP_EOF > "$DESKTOP_FILE"
 [Desktop Entry]
 Version=1.0
 Type=Application
 Name=MATLAB (Astro)
 Comment=MATLAB Technical Computing Environment
-Exec=$MATLAB_DIR/matlab-launcher %F
+Exec=$MATLAB_DIR/matlab-launcher %U
 Icon=$MATLAB_DIR/$MATLAB_RELEASE/ui/icons/16x16/matlabLogo.svg
 StartupWMClass=MATLAB $MATLAB_RELEASE
 Terminal=false
 Categories=Science;Education;Development;
-MimeType=text/x-matlab;application/matlab;application/x-matlab-data;application/vnd.mathworks.simulink.model;
+MimeType=text/x-matlab;application/matlab;application/x-matlab-data;application/vnd.mathworks.simulink.model;x-scheme-handler/matlab;x-scheme-handler/mw-matlab;
 MATLAB_DESKTOP_EOF
 
-# 6. Update Caches
-echo "🔄 Updating desktop and MIME caches..."
+# 6. Update Caches & Register Default URI Handlers
+echo "🔄 Updating desktop, MIME caches, and URI handlers..."
 update-desktop-database "$HOME/.local/share/applications/" 2>/dev/null || true
+xdg-mime default astro-matlab.desktop x-scheme-handler/matlab x-scheme-handler/mw-matlab 2>/dev/null || true
 if [ -d "$HOME/.local/share/icons" ]; then
     gtk-update-icon-cache -f -t "$HOME/.local/share/icons/" 2>/dev/null || true
 fi
